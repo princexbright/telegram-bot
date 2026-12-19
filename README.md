@@ -1138,6 +1138,35 @@ Configuration is additive: `SHUTDOWN_TIMEOUT_MS` is optional (see
 format is unchanged — a deployment that omits the new key gets the `10000` ms
 default.
 
+### Container entrypoint and SIGTERM
+
+The production `Dockerfile` starts the notifier directly in exec form:
+
+```dockerfile
+CMD ["node", "dist/index.js"]
+```
+
+Running `node` directly as PID 1 (rather than through `npm start`) ensures that
+`SIGTERM` from `docker stop` or a container orchestrator reaches `dist/index.js`
+immediately without an intermediate `npm` wrapper absorbing or delaying the
+signal:
+
+1. **First `SIGTERM`**: `src/index.ts` marks `/health` readiness as shutting
+   down (`healthServer.beginShutdown()`), records a `shutdown` audit entry,
+   drains the active poll cycle up to `SHUTDOWN_TIMEOUT_MS`, flushes the cursor
+   file, closes the health server, Telegram client, and optional metrics server,
+   flushes audit/logs, and exits `0`.
+2. **Second `SIGTERM` during drain**: forces an immediate exit with status
+   `143` (`128 + 15`) while leaving the cursor file intact (write-then-rename).
+3. **Teardown watchdog**: if post-flush teardown exceeds
+   `SHUTDOWN_TIMEOUT_MS + 10000` ms, the process exits `1` after the cursor has
+   already been persisted.
+
+Set your container runtime's stop grace period (for example `stop_grace_period`
+in Compose or `terminationGracePeriodSeconds` in Kubernetes) higher than
+`SHUTDOWN_TIMEOUT_MS + 10000` ms so the orchestrator does not send `SIGKILL`
+before the bounded drain and cursor flush complete.
+
 ## Log sampling
 
 Operational errors are sampled so a long outage cannot drown the log. Per key —
